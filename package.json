@@ -62,7 +62,15 @@
     "master:4": "node 05_authentication/05_auth_master/04_jwt_suite.js",
     "master:5": "node 05_authentication/05_auth_master/05_sessions_vs_jwt_showdown.js",
     "step27": "node 05_authentication/06_login_jwt_ownership_roles.js",
-    "auth": "node 05_authentication/05_auth_master_app.js"
+    "auth": "node 05_authentication/05_auth_master_app.js",
+    "step28": "node 06_security/01_sql_injection_recap.js",
+    "step29": "node 06_security/02_cors.js",
+    "step30": "node 06_security/03_csrf.js",
+    "step31": "node 06_security/04_xss.js",
+    "sec:1": "node 06_security/01_sql_injection_recap.js",
+    "sec:2": "node 06_security/02_cors.js",
+    "sec:3": "node 06_security/03_csrf.js",
+    "sec:4": "node 06_security/04_xss.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

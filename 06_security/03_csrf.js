@@ -116,17 +116,27 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 
-// Trusted origins allowed to perform state-changing requests
 const TRUSTED_ORIGINS = new Set([`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`]);
-
-// Server-side store mapping session/user to expected CSRF token & bank balance
 const csrfTokenStore = new Map();
-const bankAccount = { owner: 'alice', balance: 10000, transfers: [] };
+
+const bankAccount = {
+  owner: 'alice',
+  balance: 10000,
+  sameSitePolicy: null,
+  transfers: []
+};
+
+function recordLedger(entry) {
+  bankAccount.transfers.unshift({
+    id: bankAccount.transfers.length + 1,
+    timestamp: new Date().toLocaleTimeString(),
+    ...entry
+  });
+}
 
 // -----------------------------------------------------------------------------
-// 1. Express Security Middlewares: Origin Check + CSRF Token Verification
+// 1. Express Security Middlewares: Cookie Auth, Bearer Auth, Origin & CSRF Token
 // -----------------------------------------------------------------------------
-
 function requireAuthenticatedCookie(req, res, next) {
   const token = req.cookies.auth_jwt;
   if (!token) {
@@ -140,13 +150,26 @@ function requireAuthenticatedCookie(req, res, next) {
   }
 }
 
-// Defense B: Validate Origin or Referer on mutating methods (POST, PUT, PATCH, DELETE)
+function requireBearerJwt(req, res, next) {
+  const auth = req.headers.authorization || '';
+  if (!auth.startsWith('Bearer ')) {
+    return res.status(401).json({ success: false, error: 'Missing Authorization: Bearer <token> header.' });
+  }
+  try {
+    req.user = jwt.verify(auth.slice(7), JWT_SECRET);
+    next();
+  } catch {
+    return res.status(401).json({ success: false, error: 'Invalid Bearer JWT.' });
+  }
+}
+
 function verifyOriginMiddleware(req, res, next) {
   const originHeader = req.headers.origin;
   const refererHeader = req.headers.referer;
 
   if (originHeader) {
     if (!TRUSTED_ORIGINS.has(originHeader)) {
+      recordLedger({ mode: 'PROTECTED', status: 'BLOCKED', defense: 'Origin Check', reason: `Untrusted Origin: ${originHeader}` });
       return res.status(403).json({
         success: false,
         defense: 'Origin Header Validation',
@@ -160,6 +183,7 @@ function verifyOriginMiddleware(req, res, next) {
     try {
       const refOrigin = new URL(refererHeader).origin;
       if (!TRUSTED_ORIGINS.has(refOrigin)) {
+        recordLedger({ mode: 'PROTECTED', status: 'BLOCKED', defense: 'Referer Check', reason: `Untrusted Referer: ${refOrigin}` });
         return res.status(403).json({
           success: false,
           defense: 'Referer Header Validation',
@@ -172,19 +196,19 @@ function verifyOriginMiddleware(req, res, next) {
     }
   }
 
-  // Note: If neither Origin nor Referer is present on a browser mutation, reject strictly
+  recordLedger({ mode: 'PROTECTED', status: 'BLOCKED', defense: 'Origin/Referer Missing', reason: 'No Origin/Referer on mutation' });
   return res.status(403).json({
     success: false,
     error: 'CSRF Blocked: Missing Origin/Referer header on state-changing request.'
   });
 }
 
-// Defense C: Verify X-CSRF-Token header matches the server-issued token
 function verifyCsrfTokenMiddleware(req, res, next) {
   const submittedToken = req.headers['x-csrf-token'] || req.body?._csrf;
   const expectedToken = csrfTokenStore.get(req.user.sessionJti);
 
   if (!submittedToken || !expectedToken) {
+    recordLedger({ mode: 'PROTECTED', status: 'BLOCKED', defense: 'X-CSRF-Token', reason: 'Missing CSRF token' });
     return res.status(403).json({
       success: false,
       defense: 'CSRF Token Validation',
@@ -192,10 +216,10 @@ function verifyCsrfTokenMiddleware(req, res, next) {
     });
   }
 
-  // Constant-time comparison prevents timing leaks
   const bufA = Buffer.from(String(submittedToken));
   const bufB = Buffer.from(String(expectedToken));
   if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+    recordLedger({ mode: 'PROTECTED', status: 'BLOCKED', defense: 'X-CSRF-Token', reason: 'Token mismatch' });
     return res.status(403).json({
       success: false,
       defense: 'CSRF Token Validation',
@@ -207,71 +231,148 @@ function verifyCsrfTokenMiddleware(req, res, next) {
 }
 
 // -----------------------------------------------------------------------------
-// 2. Auth & Bank Transfer Routes (Vulnerable vs Protected Comparison)
+// 2. Auth, Bank Transfer & Cross-Site Behavior Simulator Endpoints
 // -----------------------------------------------------------------------------
-
-// Login: Sets JWT in an HttpOnly cookie + issues a fresh CSRF token
 app.post('/api/auth/login-cookie', (req, res) => {
-  const { sameSitePolicy = 'lax' } = req.body;
+  const sameSitePolicy = ['strict', 'lax', 'none'].includes(req.body?.sameSitePolicy)
+    ? req.body.sameSitePolicy
+    : 'lax';
   const sessionJti = crypto.randomBytes(16).toString('hex');
   const csrfToken = crypto.randomBytes(32).toString('hex');
 
   csrfTokenStore.set(sessionJti, csrfToken);
+  bankAccount.sameSitePolicy = sameSitePolicy;
 
   const jwtCookie = jwt.sign({ username: 'alice', sessionJti }, JWT_SECRET, { expiresIn: '1h' });
-
-  const cookieOptions = {
-    httpOnly: true,
-    sameSite: sameSitePolicy, // 'strict', 'lax', or 'none'
-    maxAge: 3600000
-  };
-  if (sameSitePolicy === 'none') {
-    cookieOptions.secure = true;
-  }
+  const cookieOptions = { httpOnly: true, sameSite: sameSitePolicy, maxAge: 3600000 };
+  if (sameSitePolicy === 'none') cookieOptions.secure = true;
 
   res.cookie('auth_jwt', jwtCookie, cookieOptions);
 
   res.json({
     success: true,
-    message: `Logged in! JWT stored in HttpOnly cookie (SameSite=${sameSitePolicy}).`,
-    csrfToken, // Client keeps this in memory / JS to send in X-CSRF-Token header
-    warning: 'Notice: Storing JWT inside a cookie STILL requires CSRF defense!'
+    authMode: 'JWT inside HttpOnly Cookie',
+    sameSitePolicy,
+    csrfToken,
+    message: `Logged in! auth_jwt cookie issued with SameSite=${sameSitePolicy.toUpperCase()}.`
   });
 });
 
-// ❌ Vulnerable Endpoint: Checks cookie only (no CSRF token, no Origin check)
+app.post('/api/auth/login-bearer', (req, res) => {
+  const bearerToken = jwt.sign({ username: 'alice', authType: 'bearer' }, JWT_SECRET, { expiresIn: '1h' });
+  res.json({
+    success: true,
+    authMode: 'JWT inside Authorization: Bearer Header',
+    bearerToken,
+    message: 'Bearer JWT issued. Browsers NEVER auto-attach Authorization headers across origins!'
+  });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const token = req.cookies.auth_jwt;
+  if (token) {
+    try {
+      const decoded = jwt.verify(token, JWT_SECRET);
+      csrfTokenStore.delete(decoded.sessionJti);
+    } catch { /* ignore */ }
+  }
+  res.clearCookie('auth_jwt');
+  bankAccount.sameSitePolicy = null;
+  res.json({ success: true, message: 'Logged out and cleared auth_jwt cookie.' });
+});
+
+app.get('/api/bank/account', (req, res) => {
+  res.json({
+    owner: bankAccount.owner,
+    balance: bankAccount.balance,
+    hasAuthCookie: Boolean(req.cookies.auth_jwt),
+    sameSitePolicy: bankAccount.sameSitePolicy,
+    transfers: bankAccount.transfers
+  });
+});
+
+// ❌ Vulnerable Cookie Endpoint (no Origin check, no CSRF token)
 app.post('/api/bank/transfer-vulnerable', requireAuthenticatedCookie, (req, res) => {
-  const amount = Number(req.body.amount) || 500;
-  const to = String(req.body.to || 'attacker');
+  const amount = Math.max(1, Number(req.body.amount) || 500);
+  const to = String(req.body.to || 'evil_acct');
   bankAccount.balance -= amount;
-  bankAccount.transfers.push({ mode: 'VULNERABLE', to, amount });
+  recordLedger({ mode: 'VULNERABLE (Cookie Only)', status: 'EXECUTED', to, amount });
 
   res.json({
     success: true,
-    warning: 'Transfer succeeded with cookie alone! A cross-site form could trigger this.',
+    warning: `⚠️ Transfer of $${amount} to ${to} SUCCEEDED using cookie alone!`,
     account: bankAccount
   });
 });
 
-// ✅ Protected Endpoint: Cookie Auth + Origin Validation + CSRF Token Check
+// ✅ Protected Cookie Endpoint (Cookie + Origin + X-CSRF-Token)
 app.post(
   '/api/bank/transfer-protected',
   requireAuthenticatedCookie,
   verifyOriginMiddleware,
   verifyCsrfTokenMiddleware,
   (req, res) => {
-    const amount = Number(req.body.amount) || 500;
+    const amount = Math.max(1, Number(req.body.amount) || 500);
     const to = String(req.body.to || 'friend');
     bankAccount.balance -= amount;
-    bankAccount.transfers.push({ mode: 'PROTECTED', to, amount });
+    recordLedger({ mode: 'PROTECTED (Cookie+Origin+CSRF)', status: 'EXECUTED', to, amount });
 
     res.json({
       success: true,
-      message: 'Transfer succeeded ONLY because cookie + Origin + X-CSRF-Token all matched!',
+      message: `✅ Transfer of $${amount} to ${to} approved (Cookie + Origin + X-CSRF-Token verified).`,
       account: bankAccount
     });
   }
 );
+
+// ✅ Bearer Header Endpoint (Manual Authorization header)
+app.post('/api/bank/transfer-bearer', requireBearerJwt, (req, res) => {
+  const amount = Math.max(1, Number(req.body.amount) || 250);
+  const to = String(req.body.to || 'savings');
+  bankAccount.balance -= amount;
+  recordLedger({ mode: 'BEARER HEADER', status: 'EXECUTED', to, amount });
+
+  res.json({
+    success: true,
+    message: `✅ Transfer of $${amount} to ${to} succeeded via manual Authorization: Bearer header!`,
+    account: bankAccount
+  });
+});
+
+// Cross-site browser behavior simulator (SameSite Strict vs Lax vs None vs Bearer)
+app.post('/api/csrf/simulate-cross-site', (req, res) => {
+  const { sameSite = 'lax', vector = 'hidden-post-form', authStorage = 'cookie' } = req.body;
+
+  if (authStorage === 'bearer') {
+    return res.json({
+      cookieOrHeaderAttached: false,
+      outcome: 'CSRF IMMUNE (Traditional Form/Link)',
+      explanation:
+        'Evil websites cannot force a browser to attach an `Authorization: Bearer` header automatically. Only XSS (not CSRF) could touch tokens in JS.'
+    });
+  }
+
+  let cookieAttached = false;
+  if (sameSite === 'none') {
+    cookieAttached = true;
+  } else if (sameSite === 'lax') {
+    cookieAttached = vector === 'top-level-get-link';
+  } else if (sameSite === 'strict') {
+    cookieAttached = false;
+  }
+
+  res.json({
+    sameSite,
+    vector,
+    cookieAttachedByBrowser: cookieAttached,
+    outcome: cookieAttached
+      ? '⚠️ BROWSER ATTACHED COOKIE! Origin check + X-CSRF-Token on Express are needed to stop this.'
+      : '🛡️ BROWSER WITHHELD COOKIE! SameSite blocked the cross-site credential automatically.',
+    note: vector === 'top-level-get-link'
+      ? 'Remember: NEVER execute transfers or deletions on GET routes!'
+      : 'Plain HTML <form method="POST"> skips CORS preflight—always protect cookie endpoints!'
+  });
+});
 
 app.post('/api/bank/reset', (req, res) => {
   bankAccount.balance = 10000;
@@ -280,63 +381,241 @@ app.post('/api/bank/reset', (req, res) => {
 });
 
 // -----------------------------------------------------------------------------
-// 3. Interactive CSRF Simulation UI
+// 3. Professional Interactive CSRF Attack & Defense Studio UI
 // -----------------------------------------------------------------------------
 app.get('/', (req, res) => {
   res.send(`<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Section 3: CSRF Defense Lab</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Section 3: CSRF Defense & SameSite Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <style>
-    body { font-family: system-ui, sans-serif; background:#090d16; color:#f3f4f6; padding:28px; max-width:960px; margin:0 auto; line-height:1.6; }
-    .card { background:#111827; border:1px solid #1f2937; border-radius:12px; padding:18px; margin-bottom:18px; }
-    button { padding:9px 14px; border:none; border-radius:6px; background:#059669; color:#fff; font-weight:600; cursor:pointer; margin:4px 6px 8px 0; }
-    .danger { background:#dc2626; }
-    .muted { background:#374151; }
-    pre { background:#050811; border:1px solid #1f2937; padding:12px; border-radius:8px; overflow:auto; color:#93c5fd; font-size:0.84rem; }
+    :root { --bg:#070b14; --card:#0f172a; --panel:#050811; --border:#1e293b; --text:#f8fafc; --muted:#94a3b8; --green:#34d399; --red:#f87171; --amber:#fbbf24; --blue:#38bdf8; }
+    * { box-sizing:border-box; margin:0; padding:0; }
+    body { font-family:'Plus Jakarta Sans',sans-serif; background:radial-gradient(circle at top,#1a1433 0%,var(--bg) 55%); color:var(--text); padding:28px 18px 60px; line-height:1.6; }
+    .container { max-width:1140px; margin:0 auto; }
+    header { display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:14px; margin-bottom:22px; padding-bottom:16px; border-bottom:1px solid var(--border); }
+    .badge { display:inline-block; padding:4px 12px; border-radius:999px; font-size:0.74rem; font-weight:700; text-transform:uppercase; background:rgba(248,113,113,0.14); color:var(--red); border:1px solid rgba(248,113,113,0.3); margin-bottom:8px; }
+    h1 { font-size:2rem; font-weight:800; background:linear-gradient(135deg,#f8fafc,#fbbf24); -webkit-background-clip:text; -webkit-text-fill-color:transparent; }
+    .subtitle { color:var(--muted); font-size:0.95rem; }
+    .vault-stats { display:flex; gap:10px; flex-wrap:wrap; }
+    .stat-box { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:8px 14px; font-family:'JetBrains Mono',monospace; font-size:0.8rem; }
+    .grid-2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(460px,1fr)); gap:18px; margin-bottom:18px; }
+    @media (max-width:560px) { .grid-2 { grid-template-columns:1fr; } }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:20px; margin-bottom:18px; }
+    .card h2 { font-size:1.1rem; margin-bottom:6px; }
+    .hint { color:var(--muted); font-size:0.84rem; margin-bottom:12px; }
+    label { display:block; font-size:0.76rem; font-weight:600; color:var(--muted); margin-bottom:4px; text-transform:uppercase; }
+    input, select { width:100%; padding:9px 12px; border-radius:8px; border:1px solid var(--border); background:var(--panel); color:var(--text); font-family:'JetBrains Mono',monospace; font-size:0.82rem; margin-bottom:10px; }
+    .btn-row { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+    button { padding:8px 13px; border-radius:8px; border:none; font-weight:600; font-size:0.81rem; cursor:pointer; }
+    .btn-green { background:#059669; color:#fff; }
+    .btn-red { background:#dc2626; color:#fff; }
+    .btn-blue { background:#0284c7; color:#fff; }
+    .btn-amber { background:#d97706; color:#fff; }
+    .btn-ghost { background:#1e293b; color:var(--text); border:1px solid #334155; }
+    .terminal { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px; font-family:'JetBrains Mono',monospace; font-size:0.78rem; color:#93c5fd; white-space:pre-wrap; word-break:break-word; max-height:230px; overflow:auto; }
+    table { width:100%; border-collapse:collapse; font-size:0.82rem; margin-top:8px; }
+    th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); }
+    th { color:var(--muted); font-size:0.74rem; text-transform:uppercase; }
+    .tag-ok { color:var(--green); font-weight:700; }
+    .tag-blk { color:var(--red); font-weight:700; }
   </style>
 </head>
 <body>
-  <h1>Section 3: CSRF (Cross-Site Request Forgery) Lab</h1>
-  <div class="card">
-    <button onclick="loginCookie('lax')">1. Login (JWT in Cookie, SameSite=Lax)</button>
-    <button class="danger" onclick="callProtected(false)">2a. Attack Protected Route (No CSRF Token)</button>
-    <button onclick="callProtected(true)">2b. Legit Protected Route (With X-CSRF-Token)</button>
-    <button class="danger" onclick="callVulnerable()">3. Vulnerable Route (Cookie Only)</button>
-    <button class="muted" onclick="resetBank()">Reset Balance</button>
-    <pre id="out">// Click "1. Login" first to receive auth_jwt cookie + CSRF token...</pre>
+  <div class="container">
+    <header>
+      <div>
+        <span class="badge">06_security • Section 3 • CSRF Defense</span>
+        <h1>Cross-Site Request Forgery (CSRF) Attack &amp; Defense Lab</h1>
+        <p class="subtitle">Test cookie-based JWT vs Bearer header JWT, <code>SameSite</code> policies, <code>Origin</code> checks, and <code>X-CSRF-Token</code> validation.</p>
+      </div>
+      <div class="vault-stats">
+        <div class="stat-box">Balance: <strong id="balDisplay" style="color:var(--green);">$10,000</strong></div>
+        <div class="stat-box">Cookie: <strong id="cookieStatus">None</strong></div>
+        <div class="stat-box">Bearer: <strong id="bearerStatus">None</strong></div>
+      </div>
+    </header>
+
+    <div class="grid-2">
+      <!-- Auth & Bank Transfer Tester -->
+      <div class="card">
+        <h2><span>🏦</span> 1. Bank Transfer: Vulnerable vs Protected vs Bearer</h2>
+        <p class="hint">Step 1: Log in with a Cookie (<code>auth_jwt</code>) and/or Bearer JWT. Step 2: Try legitimate and forged requests.</p>
+
+        <div class="btn-row">
+          <button class="btn-green" onclick="loginCookie('lax')">Login Cookie (SameSite=Lax)</button>
+          <button class="btn-green" onclick="loginCookie('strict')">Login Cookie (Strict)</button>
+          <button class="btn-blue" onclick="loginBearer()">Login Bearer Header</button>
+          <button class="btn-ghost" onclick="logoutCookie()">Logout</button>
+        </div>
+
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+          <div>
+            <label>Recipient</label>
+            <input id="recipient" value="bob_friend" />
+          </div>
+          <div>
+            <label>Amount ($)</label>
+            <input id="amount" type="number" value="500" />
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button class="btn-red" onclick="sendVulnerable()">⚠️ Attack Vulnerable Cookie Route</button>
+          <button class="btn-amber" onclick="sendProtected(false)">❌ Protected Route (Missing X-CSRF-Token → 403)</button>
+          <button class="btn-green" onclick="sendProtected(true)">✅ Protected Route (With X-CSRF-Token → 200)</button>
+          <button class="btn-blue" onclick="sendBearer()">🎟️ Transfer via Authorization: Bearer</button>
+          <button class="btn-ghost" onclick="resetBank()">Reset Ledger</button>
+        </div>
+
+        <div class="terminal" id="actionOut">// Action response appears here...</div>
+      </div>
+
+      <!-- Cross-Site Behavior Simulator + Audit Ledger -->
+      <div class="card">
+        <h2><span>🎭</span> 2. Evil-Site.com Cross-Site Matrix Simulator</h2>
+        <p class="hint">See when browsers auto-attach cookies vs when <code>SameSite</code> or <code>Bearer</code> stops the attack.</p>
+        <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
+          <div>
+            <label>Auth Storage</label>
+            <select id="matStorage">
+              <option value="cookie" selected>JWT in Cookie</option>
+              <option value="bearer">JWT in Bearer Header</option>
+            </select>
+          </div>
+          <div>
+            <label>SameSite Policy</label>
+            <select id="matSameSite">
+              <option value="strict">Strict</option>
+              <option value="lax" selected>Lax</option>
+              <option value="none">None (HTTPS)</option>
+            </select>
+          </div>
+          <div>
+            <label>Cross-Site Vector</label>
+            <select id="matVector">
+              <option value="hidden-post-form" selected>Hidden POST &lt;form&gt;</option>
+              <option value="top-level-get-link">Top-Level GET &lt;a href&gt;</option>
+            </select>
+          </div>
+        </div>
+        <button class="btn-blue" onclick="simulateCrossSite()">Simulate Browser Behavior</button>
+        <div class="terminal" id="simOut" style="margin-top:10px; max-height:140px;">// Matrix result appears here...</div>
+
+        <h3 style="font-size:0.95rem; margin:14px 0 6px;">Live Bank Security Audit Ledger</h3>
+        <table>
+          <thead><tr><th>Time</th><th>Mode</th><th>Result</th><th>Details</th></tr></thead>
+          <tbody id="ledgerBody"></tbody>
+        </table>
+      </div>
+    </div>
   </div>
+
   <script>
-    let savedCsrfToken = '';
+    let csrfToken = '';
+    let bearerToken = '';
+
+    async function refreshAccount() {
+      const r = await fetch('/api/bank/account');
+      const data = await r.json();
+      document.getElementById('balDisplay').textContent = '$' + data.balance.toLocaleString();
+      document.getElementById('cookieStatus').textContent = data.hasAuthCookie ? ('Active (' + (data.sameSitePolicy || 'lax') + ')') : 'None';
+      document.getElementById('bearerStatus').textContent = bearerToken ? 'Active (Memory)' : 'None';
+
+      const tbody = document.getElementById('ledgerBody');
+      tbody.innerHTML = '';
+      data.transfers.slice(0, 6).forEach(function (t) {
+        const tr = document.createElement('tr');
+        const td1 = document.createElement('td'); td1.textContent = t.timestamp;
+        const td2 = document.createElement('td'); td2.textContent = t.mode;
+        const td3 = document.createElement('td'); td3.textContent = t.status;
+        td3.className = t.status === 'EXECUTED' ? 'tag-ok' : 'tag-blk';
+        const td4 = document.createElement('td'); td4.textContent = t.reason || ('$' + t.amount + ' → ' + t.to);
+        tr.appendChild(td1); tr.appendChild(td2); tr.appendChild(td3); tr.appendChild(td4);
+        tbody.appendChild(tr);
+      });
+    }
+
     async function loginCookie(policy) {
       const r = await fetch('/api/auth/login-cookie', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sameSitePolicy: policy })
       });
       const data = await r.json();
-      savedCsrfToken = data.csrfToken || '';
-      document.getElementById('out').textContent = JSON.stringify(data, null, 2);
+      csrfToken = data.csrfToken || '';
+      document.getElementById('actionOut').textContent = JSON.stringify(data, null, 2);
+      await refreshAccount();
     }
-    async function callProtected(includeCsrf) {
-      const headers = { 'Content-Type': 'application/json' };
-      if (includeCsrf) headers['X-CSRF-Token'] = savedCsrfToken;
-      const r = await fetch('/api/bank/transfer-protected', {
-        method: 'POST', headers, body: JSON.stringify({ to: 'bob', amount: 500 })
-      });
-      document.getElementById('out').textContent = JSON.stringify({ status: r.status, body: await r.json() }, null, 2);
+
+    async function loginBearer() {
+      const r = await fetch('/api/auth/login-bearer', { method: 'POST' });
+      const data = await r.json();
+      bearerToken = data.bearerToken || '';
+      document.getElementById('actionOut').textContent = JSON.stringify(data, null, 2);
+      await refreshAccount();
     }
-    async function callVulnerable() {
+
+    async function logoutCookie() {
+      const r = await fetch('/api/auth/logout', { method: 'POST' });
+      csrfToken = ''; bearerToken = '';
+      document.getElementById('actionOut').textContent = JSON.stringify(await r.json(), null, 2);
+      await refreshAccount();
+    }
+
+    async function sendVulnerable() {
       const r = await fetch('/api/bank/transfer-vulnerable', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ to: 'evil_acct', amount: 500 })
+        body: JSON.stringify({ to: document.getElementById('recipient').value, amount: document.getElementById('amount').value })
       });
-      document.getElementById('out').textContent = JSON.stringify({ status: r.status, body: await r.json() }, null, 2);
+      document.getElementById('actionOut').textContent = 'HTTP ' + r.status + '\\n' + JSON.stringify(await r.json(), null, 2);
+      await refreshAccount();
     }
+
+    async function sendProtected(withToken) {
+      const headers = { 'Content-Type': 'application/json' };
+      if (withToken) headers['X-CSRF-Token'] = csrfToken;
+      const r = await fetch('/api/bank/transfer-protected', {
+        method: 'POST', headers,
+        body: JSON.stringify({ to: document.getElementById('recipient').value, amount: document.getElementById('amount').value })
+      });
+      document.getElementById('actionOut').textContent = 'HTTP ' + r.status + '\\n' + JSON.stringify(await r.json(), null, 2);
+      await refreshAccount();
+    }
+
+    async function sendBearer() {
+      const headers = { 'Content-Type': 'application/json' };
+      if (bearerToken) headers['Authorization'] = 'Bearer ' + bearerToken;
+      const r = await fetch('/api/bank/transfer-bearer', {
+        method: 'POST', headers,
+        body: JSON.stringify({ to: document.getElementById('recipient').value, amount: document.getElementById('amount').value })
+      });
+      document.getElementById('actionOut').textContent = 'HTTP ' + r.status + '\\n' + JSON.stringify(await r.json(), null, 2);
+      await refreshAccount();
+    }
+
+    async function simulateCrossSite() {
+      const r = await fetch('/api/csrf/simulate-cross-site', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          authStorage: document.getElementById('matStorage').value,
+          sameSite: document.getElementById('matSameSite').value,
+          vector: document.getElementById('matVector').value
+        })
+      });
+      document.getElementById('simOut').textContent = JSON.stringify(await r.json(), null, 2);
+    }
+
     async function resetBank() {
-      const r = await fetch('/api/bank/reset', { method: 'POST' });
-      document.getElementById('out').textContent = JSON.stringify(await r.json(), null, 2);
+      await fetch('/api/bank/reset', { method: 'POST' });
+      await refreshAccount();
     }
+
+    refreshAccount();
+    simulateCrossSite();
   </script>
 </body>
 </html>`);
@@ -344,7 +623,7 @@ app.get('/', (req, res) => {
 
 if (require.main === module) {
   app.listen(PORT, () => {
-    console.log(`\n🎭 Section 3 (CSRF) running at http://localhost:${PORT}\n`);
+    console.log(`\n🎭 Section 3 (CSRF Studio) running at http://localhost:${PORT}\n`);
   });
 }
 
@@ -352,5 +631,6 @@ module.exports = {
   app,
   verifyOriginMiddleware,
   verifyCsrfTokenMiddleware,
-  requireAuthenticatedCookie
+  requireAuthenticatedCookie,
+  requireBearerJwt
 };
