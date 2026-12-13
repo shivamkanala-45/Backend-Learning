@@ -67,10 +67,16 @@
     "step29": "node 06_security/02_cors.js",
     "step30": "node 06_security/03_csrf.js",
     "step31": "node 06_security/04_xss.js",
+    "step32": "node 06_security/05_rate_limiting.js",
+    "step33": "node 06_security/06_secrets_management.js",
+    "step34": "node 06_security/07_authentication_vulnerabilities.js",
     "sec:1": "node 06_security/01_sql_injection_recap.js",
     "sec:2": "node 06_security/02_cors.js",
     "sec:3": "node 06_security/03_csrf.js",
-    "sec:4": "node 06_security/04_xss.js"
+    "sec:4": "node 06_security/04_xss.js",
+    "sec:5": "node 06_security/05_rate_limiting.js",
+    "sec:6": "node 06_security/06_secrets_management.js",
+    "sec:7": "node 06_security/07_authentication_vulnerabilities.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
