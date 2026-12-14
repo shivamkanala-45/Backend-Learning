@@ -70,13 +70,19 @@
     "step32": "node 06_security/05_rate_limiting.js",
     "step33": "node 06_security/06_secrets_management.js",
     "step34": "node 06_security/07_authentication_vulnerabilities.js",
+    "step35": "node 07_file_uploads/01_why_not_json_and_multipart.js",
+    "step36": "node 07_file_uploads/02_multer_storage_single_array.js",
+    "step37": "node 07_file_uploads/03_multer_mvc_pg_ownership.js",
     "sec:1": "node 06_security/01_sql_injection_recap.js",
     "sec:2": "node 06_security/02_cors.js",
     "sec:3": "node 06_security/03_csrf.js",
     "sec:4": "node 06_security/04_xss.js",
     "sec:5": "node 06_security/05_rate_limiting.js",
     "sec:6": "node 06_security/06_secrets_management.js",
-    "sec:7": "node 06_security/07_authentication_vulnerabilities.js"
+    "sec:7": "node 06_security/07_authentication_vulnerabilities.js",
+    "upload:1": "node 07_file_uploads/01_why_not_json_and_multipart.js",
+    "upload:2": "node 07_file_uploads/02_multer_storage_single_array.js",
+    "upload:3": "node 07_file_uploads/03_multer_mvc_pg_ownership.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
@@ -86,6 +92,7 @@
     "express-session": "^1.19.0",
     "express-validator": "^7.3.2",
     "jsonwebtoken": "^9.0.3",
+    "multer": "^2.5.0",
     "pg": "^8.23.0",
     "zod": "^4.6.1"
   }

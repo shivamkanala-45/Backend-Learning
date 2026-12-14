@@ -12,3 +12,6 @@ node_modules/
 npm-debug.log*
 .DS_Store
 Thumbs.db
+
+# Uploaded demo files
+07_file_uploads/uploads/
