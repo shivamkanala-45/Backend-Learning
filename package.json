@@ -73,6 +73,11 @@
     "step35": "node 07_file_uploads/01_why_not_json_and_multipart.js",
     "step36": "node 07_file_uploads/02_multer_storage_single_array.js",
     "step37": "node 07_file_uploads/03_multer_mvc_pg_ownership.js",
+    "step38": "node 08_mongodb/01_nosql_document_model_and_pg_comparison.js",
+    "step39": "node 08_mongodb/02_objectid_vs_primary_key.js",
+    "step40": "node 08_mongodb/03_mongoose_odm_and_crud.js",
+    "step41": "node 08_mongodb/04_mongoose_schema_refs_and_crud.js",
+    "step42": "node 08_mongodb/05_mongoose_populate_and_sql_join.js",
     "sec:1": "node 06_security/01_sql_injection_recap.js",
     "sec:2": "node 06_security/02_cors.js",
     "sec:3": "node 06_security/03_csrf.js",
@@ -82,7 +87,12 @@
     "sec:7": "node 06_security/07_authentication_vulnerabilities.js",
     "upload:1": "node 07_file_uploads/01_why_not_json_and_multipart.js",
     "upload:2": "node 07_file_uploads/02_multer_storage_single_array.js",
-    "upload:3": "node 07_file_uploads/03_multer_mvc_pg_ownership.js"
+    "upload:3": "node 07_file_uploads/03_multer_mvc_pg_ownership.js",
+    "mongo:1": "node 08_mongodb/01_nosql_document_model_and_pg_comparison.js",
+    "mongo:2": "node 08_mongodb/02_objectid_vs_primary_key.js",
+    "mongo:3": "node 08_mongodb/03_mongoose_odm_and_crud.js",
+    "mongo:4": "node 08_mongodb/04_mongoose_schema_refs_and_crud.js",
+    "mongo:5": "node 08_mongodb/05_mongoose_populate_and_sql_join.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
@@ -92,6 +102,7 @@
     "express-session": "^1.19.0",
     "express-validator": "^7.3.2",
     "jsonwebtoken": "^9.0.3",
+    "mongoose": "^9.13.6",
     "multer": "^2.5.0",
     "pg": "^8.23.0",
     "zod": "^4.6.1"
